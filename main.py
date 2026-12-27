@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+import urllib.parse
 from datetime import datetime
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,15 +20,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# État et configuration en mémoire
 config = {
     "session": os.getenv("CI_SESSION", ""),
     "uid": os.getenv("USER_UID", ""),
     "actif": "EURUSD_otc",
     "amount": 1.0,
     "duration": 60,
-    "mode": "demo",  # "demo" ou "real"
-    "enabled": False
+    "mode": "demo",
+    "enabled": False,
+    "reload_needed": True
 }
 
 etat = {
@@ -40,7 +41,6 @@ etat = {
     "logs": []
 }
 
-# Modèles alignés exactement sur les champs envoyés par Base44
 class ConfigPayload(BaseModel):
     session: str
     uid: str
@@ -53,6 +53,13 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
+def nettoyer_session(raw_session: str) -> str:
+    s = str(raw_session).strip()
+    if s.startswith("ci_session="):
+        s = s.replace("ci_session=", "", 1)
+    s = s.strip('"').strip("'").rstrip(";")
+    return urllib.parse.unquote(s)
+
 def creer_ssid(is_demo: bool) -> str:
     if not config["session"] or not config["uid"]:
         return ""
@@ -60,8 +67,12 @@ def creer_ssid(is_demo: bool) -> str:
         uid_int = int(str(config["uid"]).strip())
     except ValueError:
         return ""
+    session_propre = nettoyer_session(config["session"])
+    # Si l'utilisateur a déjà collé le SSID complet 42["auth",...]
+    if session_propre.startswith('42["auth"'):
+        return session_propre
     payload = {
-        "session": str(config["session"]).strip(),
+        "session": session_propre,
         "isDemo": 1 if is_demo else 0,
         "uid": uid_int,
         "platform": 2
@@ -69,75 +80,86 @@ def creer_ssid(is_demo: bool) -> str:
     return f'42["auth",{json.dumps(payload, separators=(",", ":"))}]'
 
 async def moteur_trading():
+    client_d = None
+    client_r = None
+
     while True:
         try:
             ssid_demo = creer_ssid(True)
             ssid_real = creer_ssid(False)
 
-            if ssid_demo and ssid_real:
-                # 1. Connexion Démo + Lecture du marché OTC
+            if not ssid_demo or not ssid_real:
+                etat["connected"] = False
+                etat["status"] = "En attente de CI_SESSION et USER_UID valides"
+                await asyncio.sleep(3)
+                continue
+
+            # Reconnexion uniquement au démarrage ou si les clés changent
+            if config["reload_needed"] or client_d is None or client_r is None:
+                if client_d:
+                    try: await client_d.disconnect()
+                    except: pass
+                if client_r:
+                    try: await client_r.disconnect()
+                    except: pass
+
+                etat["status"] = "Authentification Pocket Option en cours..."
                 client_d = AsyncPocketOptionClient(ssid=ssid_demo, is_demo=True)
                 await client_d.connect()
-                etat["solde_demo"] = await client_d.get_balance()
+                await asyncio.sleep(2)  # Laisse le temps au serveur de valider le auth
 
-                candles = await client_d.get_candles(config["actif"], 60, 25)
-                if candles:
-                    etat["bougies"] = candles
-                    etat["prix_actuel"] = candles[-1]["close"]
-
-                # Exécution en mode DÉMO si activé
-                if config["enabled"] and config["mode"] == "demo" and len(candles) >= 2:
-                    direction = "call" if candles[-1]["close"] > candles[-2]["close"] else "put"
-                    await client_d.place_order(
-                        asset=config["actif"],
-                        amount=config["amount"],
-                        direction=direction,
-                        duration=config["duration"]
-                    )
-                    heure = datetime.now().strftime("%H:%M:%S")
-                    etat["logs"].insert(0, {
-                        "time": heure,
-                        "mode": "DEMO",
-                        "asset": config["actif"],
-                        "direction": direction.upper(),
-                        "amount": config["amount"]
-                    })
-
-                await client_d.disconnect()
-
-                # 2. Connexion Réel
                 client_r = AsyncPocketOptionClient(ssid=ssid_real, is_demo=False)
                 await client_r.connect()
-                etat["solde_reel"] = await client_r.get_balance()
+                await asyncio.sleep(2)
 
-                # Exécution en mode RÉEL si activé
-                if config["enabled"] and config["mode"] == "real" and len(candles) >= 2:
-                    direction = "call" if candles[-1]["close"] > candles[-2]["close"] else "put"
-                    await client_r.place_order(
-                        asset=config["actif"],
-                        amount=config["amount"],
-                        direction=direction,
-                        duration=config["duration"]
-                    )
-                    heure = datetime.now().strftime("%H:%M:%S")
-                    etat["logs"].insert(0, {
-                        "time": heure,
-                        "mode": "REAL",
-                        "asset": config["actif"],
-                        "direction": direction.upper(),
-                        "amount": config["amount"]
-                    })
+                config["reload_needed"] = False
 
-                await client_r.disconnect()
-                etat["connected"] = True
-                etat["status"] = "Connecté en direct"
+            # Lecture des soldes
+            solde_d = await client_d.get_balance()
+            solde_r = await client_r.get_balance()
+
+            if solde_d is not None:
+                etat["solde_demo"] = float(solde_d)
+            if solde_r is not None:
+                etat["solde_reel"] = float(solde_r)
+
+            # Lecture des bougies OTC en direct
+            candles = await client_d.get_candles(config["actif"], 60, 25)
+            if candles:
+                etat["bougies"] = candles
+                etat["prix_actuel"] = candles[-1]["close"]
+
+            # Exécution automatique si activée
+            if config["enabled"] and candles and len(candles) >= 2:
+                direction = "call" if candles[-1]["close"] > candles[-2]["close"] else "put"
+                cible = client_r if config["mode"] == "real" else client_d
+                label_mode = "REAL" if config["mode"] == "real" else "DEMO"
+
+                await cible.place_order(
+                    asset=config["actif"],
+                    amount=config["amount"],
+                    direction=direction,
+                    duration=config["duration"]
+                )
+                heure = datetime.now().strftime("%H:%M:%S")
+                etat["logs"].insert(0, {
+                    "time": heure,
+                    "mode": label_mode,
+                    "asset": config["actif"],
+                    "direction": direction.upper(),
+                    "amount": config["amount"]
+                })
                 etat["logs"] = etat["logs"][:20]
+
+            etat["connected"] = True
+            etat["status"] = "Connecté en direct"
 
         except Exception as e:
             etat["connected"] = False
             etat["status"] = f"Erreur de connexion : {str(e)}"
+            config["reload_needed"] = True  # Force une reconnexion propre au tour suivant
 
-        await asyncio.sleep(3)
+        await asyncio.sleep(4)
 
 @app.on_event("startup")
 async def startup():
@@ -173,7 +195,8 @@ async def set_config(data: ConfigPayload):
     config["uid"] = data.uid
     if data.actif:
         config["actif"] = data.actif
-    etat["status"] = "Identifiants reçus, connexion..."
+    config["reload_needed"] = True
+    etat["status"] = "Nouveaux identifiants reçus, connexion..."
     return {"ok": True, "message": "Configuration enregistrée"}
 
 @app.post("/toggle-bot")

@@ -1,4 +1,6 @@
 import os
+import re
+import json
 import asyncio
 from datetime import datetime
 from fastapi import FastAPI
@@ -51,14 +53,46 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
+def formater_ssid_valide(raw_val: str, is_demo: bool) -> str:
+    """Nettoie et convertit n'importe quel format copié depuis Chrome en vrai SSID JSON."""
+    val = str(raw_val).strip()
+    if not val:
+        return ""
+
+    # 1. Si c'est déjà un JSON 42["auth",{...}] valide
+    if val.startswith('42["auth",'):
+        try:
+            json_part = val[len('42["auth",'):-1]
+            data = json.loads(json_part)
+            data["isDemo"] = 1 if is_demo else 0
+            return f'42["auth",{json.dumps(data, separators=(",", ":"))}]'
+        except Exception:
+            pass
+
+    # 2. Extraction automatique du sessionToken ou session dans la vue dépliée Chrome
+    match_token = re.search(r'(?:sessionToken|session)\s*[:=]\s*["\']([^"\']+)["\']', val)
+    token = match_token.group(1) if match_token else val.strip('"').strip("'")
+
+    # Extraction de l'UID (par défaut 145350882)
+    match_uid = re.search(r'uid\s*[:=]\s*["\']?(\d+)["\']?', val)
+    uid = int(match_uid.group(1)) if match_uid else 145350882
+
+    payload = {
+        "session": token,
+        "isDemo": 1 if is_demo else 0,
+        "uid": uid,
+        "platform": 2
+    }
+    return f'42["auth",{json.dumps(payload, separators=(",", ":"))}]'
+
 async def moteur_trading():
     client_d = None
     client_r = None
 
     while True:
         try:
-            ssid_d = str(config["ssid_demo"]).strip()
-            ssid_r = str(config["ssid_real"]).strip()
+            ssid_d = formater_ssid_valide(config["ssid_demo"], True)
+            ssid_r = formater_ssid_valide(config["ssid_real"], False)
 
             if not ssid_d and not ssid_r:
                 etat["connected"] = False
@@ -107,7 +141,6 @@ async def moteur_trading():
                 etat["bougies"] = candles
                 etat["prix_actuel"] = candles[-1]["close"]
 
-            # Exécution automatique des ordres
             if config["enabled"] and candles and len(candles) >= 2:
                 direction = "call" if candles[-1]["close"] > candles[-2]["close"] else "put"
                 cible = client_r if (config["mode"] == "real" and client_r) else client_d
@@ -170,8 +203,8 @@ async def get_status(actif: Optional[str] = None):
 
 @app.post("/config")
 async def set_config(data: ConfigPayload):
-    if data.session and data.session.startswith('42["auth"'):
-        if '"isDemo":1' in data.session:
+    if data.session:
+        if '"isDemo":1' in data.session or "'isDemo': 1" in data.session:
             config["ssid_demo"] = data.session
         else:
             config["ssid_real"] = data.session

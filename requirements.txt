@@ -1,4 +1,4 @@
 fastapi
 uvicorn
-python-socketio[client]
-aiohttp
+websockets
+pydantic

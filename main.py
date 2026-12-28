@@ -10,8 +10,7 @@ app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 config = {
-    "token": os.getenv("SSID_DEMO", "").strip(),
-    "uid": os.getenv("USER_UID", "145350882").strip(),
+    "raw_auth": os.getenv("SSID_DEMO", "").strip(),
     "actif": "EURUSD_otc",
     "actif_prev": "",
     "amount": 1.0,
@@ -44,12 +43,36 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
-ENDPOINTS_PO = [
-    (f"https://{p}.{d}", path)
-    for d in ["po.site", "po.market"]
-    for p in ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu"]
-    for path in ["/cabinet-client/socket.io", "/socket.io"]
+SERVEURS_TRADING = [
+    "https://po.market",
+    "https://po.market",
+    "https://po.market",
+    "https://po.market",
+    "https://po.site"
 ]
+
+def extraire_payload_auth(raw: str, is_demo: bool) -> Optional[dict]:
+    txt = str(raw).strip()
+    if "435 B" in txt:
+        txt = txt.split("}]")[0] + "}]"
+    if txt.startswith('42["auth",'):
+        try:
+            json_str = txt[len('42["auth",'):-1]
+            data = json.loads(json_str)
+            data["isDemo"] = 1 if is_demo else 0
+            return data
+        except Exception:
+            pass
+    if txt.startswith("a:4:"):
+        return {
+            "session": txt,
+            "isDemo": 1 if is_demo else 0,
+            "uid": 145350882,
+            "platform": 2,
+            "isFastHistory": True,
+            "isOptimized": True
+        }
+    return None
 
 def decode_po(raw: Any) -> Any:
     if isinstance(raw, bytes):
@@ -58,21 +81,6 @@ def decode_po(raw: Any) -> Any:
         try: return json.loads(raw)
         except Exception: return raw
     return raw
-
-def lire_soldes(obj: Any):
-    if isinstance(obj, dict):
-        if obj.get("demoBalance") is not None:
-            try: etat["solde_demo"] = float(obj["demoBalance"])
-            except Exception: pass
-        if obj.get("balance") is not None:
-            try:
-                val = float(obj["balance"])
-                if obj.get("isDemo") == 1: etat["solde_demo"] = val
-                else: etat["solde_reel"] = val
-            except Exception: pass
-        for v in obj.values(): lire_soldes(v)
-    elif isinstance(obj, list):
-        for i in obj: lire_soldes(i)
 
 def maj_bougie(ts: int, prix: float):
     m_ts = (ts // 60) * 60
@@ -84,35 +92,37 @@ def maj_bougie(ts: int, prix: float):
         etat["bougies"].append({"time": m_ts, "open": prix, "high": prix, "low": prix, "close": prix})
         etat["bougies"] = etat["bougies"][-40:]
 
-async def moteur_direct():
+async def boucle_compte(is_demo: bool):
+    cle_solde = "solde_demo" if is_demo else "solde_reel"
     while True:
-        token = config["token"]
-        if not token:
-            etat["connected"], etat["status"] = False, "En attente du sessionToken"
+        payload = extraire_payload_auth(config["raw_auth"], is_demo)
+        if not payload:
+            etat["status"] = "En attente de la trame complète 42[\"auth\",...]"
             await asyncio.sleep(3)
             continue
 
-        config["reconnect"], config["actif_prev"] = False, ""
-        serveur_actif = False
+        sio = socketio.AsyncClient(reconnection=False)
 
-        for url, path in ENDPOINTS_PO:
-            if config["reconnect"]:
-                break
-            sio = socketio.AsyncClient(reconnection=False)
-            reponse_recue = asyncio.Event()
+        @sio.event
+        async def connect():
+            await sio.emit("auth", payload)
 
-            @sio.event
-            async def connect():
-                await sio.emit("auth", {"sessionToken": token, "uid": str(config["uid"]), "lang": "fr", "currentUrl": "cabinet", "isChart": 1})
-                await sio.emit("getBalance", {"isDemo": 1})
-                await sio.emit("getBalance", {"isDemo": 0})
+        @sio.on("*")
+        async def catch_all(event, data):
+            d = decode_po(data)
+            if is_demo:
+                etat["dernier_event_po"] = f"{event}: {str(d)[:130]}"
 
-            @sio.on("*")
-            async def catch_all(event, data):
-                d = decode_po(data)
-                etat["dernier_event_po"] = f"{event}: {str(d)[:140]}"
-                reponse_recue.set()
-                lire_soldes(d)
+            # Extraction directe du solde
+            if isinstance(d, dict) and "balance" in d:
+                try: etat[cle_solde] = float(d["balance"])
+                except Exception: pass
+            elif isinstance(d, list) and len(d) >= 1 and isinstance(d[0], dict) and "balance" in d[0]:
+                try: etat[cle_solde] = float(d[0]["balance"])
+                except Exception: pass
+
+            # Cotations et bougies (sur le flux Démo uniquement pour éviter les doublons)
+            if is_demo:
                 if isinstance(d, list) and d and isinstance(d[0], list) and len(d[0]) >= 3 and str(d[0][0]) == config["actif"]:
                     try: maj_bougie(int(float(d[0][1])), float(d[0][2]))
                     except Exception: pass
@@ -120,41 +130,44 @@ async def moteur_direct():
                     nb = [{"time": int(c["time"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]), "close": float(c["close"])} for c in d["candles"][-40:] if isinstance(c, dict) and "close" in c]
                     if nb: etat["bougies"], etat["prix_actuel"] = nb, nb[-1]["close"]
 
+        for url in SERVEURS_TRADING:
+            if config["reconnect"]:
+                break
             try:
-                etat["status"] = f"Test {url}{path}..."
-                await sio.connect(url, socketio_path=path, transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
-                await asyncio.wait_for(reponse_recue.wait(), timeout=3.0)
-                serveur_actif = True
-                etat["connected"], etat["status"] = True, f"Connecté en direct ({url}{path})"
+                await sio.connect(url, socketio_path="/socket.io", transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
+                etat["connected"] = True
+                etat["status"] = f"Connecté en direct ({url})"
+                actif_local = ""
 
                 while sio.connected and not config["reconnect"]:
-                    if config["actif"] != config["actif_prev"]:
+                    if is_demo and config["actif"] != actif_local:
                         etat["bougies"], etat["prix_actuel"] = [], 0.0
                         await sio.emit("changeSymbol", {"asset": config["actif"], "period": 60})
                         await sio.emit("loadHistoryPeriod", {"asset": config["actif"], "index": int(datetime.now().timestamp()), "time": int(datetime.now().timestamp()), "offset": 40, "period": 60})
-                        config["actif_prev"] = config["actif"]
-                    if config["enabled"] and len(etat["bougies"]) >= 2:
+                        actif_local = config["actif"]
+
+                    mode_correspond = (is_demo and config["mode"] == "demo") or (not is_demo and config["mode"] == "real")
+                    if config["enabled"] and mode_correspond and len(etat["bougies"]) >= 2:
                         direction = "call" if etat["bougies"][-1]["close"] > etat["bougies"][-2]["close"] else "put"
-                        is_d = 1 if config["mode"] == "demo" else 0
-                        await sio.emit("openOrder", {"asset": config["actif"], "amount": config["amount"], "action": direction, "isDemo": is_d, "requestId": int(datetime.now().timestamp()), "optionType": 100, "time": config["duration"]})
-                        etat["logs"].insert(0, {"time": datetime.now().strftime("%H:%M:%S"), "mode": "DEMO" if is_d else "REAL", "asset": config["actif"], "direction": direction.upper(), "amount": config["amount"]})
+                        await sio.emit("openOrder", {"asset": config["actif"], "amount": config["amount"], "action": direction, "isDemo": 1 if is_demo else 0, "requestId": int(datetime.now().timestamp()), "optionType": 100, "time": config["duration"]})
+                        etat["logs"].insert(0, {"time": datetime.now().strftime("%H:%M:%S"), "mode": "DEMO" if is_demo else "REAL", "asset": config["actif"], "direction": direction.upper(), "amount": config["amount"]})
                         etat["logs"] = etat["logs"][:20]
                     await asyncio.sleep(4)
                 break
             except Exception:
-                pass
+                await asyncio.sleep(0.3)
             finally:
                 if sio.connected:
                     await sio.disconnect()
 
-        if not serveur_actif:
-            etat["connected"] = False
-            etat["status"] = "Aucun serveur n'a répondu (sessionToken expiré ou bloqué)"
-        await asyncio.sleep(4)
+        if config["reconnect"] and is_demo:
+            config["reconnect"] = False
+        await asyncio.sleep(3)
 
 @app.on_event("startup")
 async def startup():
-    asyncio.create_task(moteur_direct())
+    asyncio.create_task(boucle_compte(True))
+    asyncio.create_task(boucle_compte(False))
 
 @app.get("/")
 async def racine():
@@ -167,10 +180,12 @@ async def get_status(actif: Optional[str] = None):
 
 @app.post("/config")
 async def set_config(data: ConfigPayload):
-    if data.session: config["token"], config["reconnect"] = data.session.strip(), True
-    if data.uid: config["uid"] = str(data.uid).strip()
-    if data.actif: config["actif"] = data.actif
-    return {"ok": True, "message": "Token mis à jour"}
+    if data.session:
+        config["raw_auth"] = data.session.strip()
+        config["reconnect"] = True
+    if data.actif:
+        config["actif"] = data.actif
+    return {"ok": True, "message": "Trame auth enregistrée"}
 
 @app.post("/toggle-bot")
 async def toggle_bot(data: TogglePayload):

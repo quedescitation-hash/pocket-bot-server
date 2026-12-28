@@ -120,20 +120,28 @@ async def boucle_compte(is_demo: bool):
         async def connect():
             await sio.emit("auth", payload)
             await asyncio.sleep(0.5)
-            await sio.emit("ps")
-            await sio.emit("getBalance", {"isDemo": 1 if is_demo else 0})
+            await sio.emit("indicator/load")
+            await sio.emit("favorite/load")
+            await sio.emit("price-alert/load")
+            await sio.emit("subscribeSymbol", config["actif"])
+            await sio.emit("subfor", config["actif"])
 
         @sio.on("*")
         async def catch_all(event, data):
             d = decode_po(data)
-            if is_demo and event != "updateAssets":
+            if is_demo and event not in ("updateAssets", "updateStream"):
                 etat["dernier_event_po"] = f"{event}: {str(d)[:130]}"
             scanner_solde(d, cle_solde)
 
             if is_demo:
-                if isinstance(d, list) and d and isinstance(d[0], list) and len(d[0]) >= 3 and str(d[0][0]) == config["actif"]:
-                    try: maj_bougie(int(float(d[0][1])), float(d[0][2]))
-                    except Exception: pass
+                # Flux de cotations en direct (updateStream ou liste [[actif, ts, prix]])
+                if isinstance(d, list) and d:
+                    items = d if isinstance(d[0], list) else [d]
+                    for tick in items:
+                        if isinstance(tick, list) and len(tick) >= 3 and str(tick[0]) == config["actif"]:
+                            try: maj_bougie(int(float(tick[1])), float(tick[2]))
+                            except Exception: pass
+                # Historique de bougies
                 if isinstance(d, dict) and isinstance(d.get("candles"), list):
                     nb = [{"time": int(c["time"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]), "close": float(c["close"])} for c in d["candles"][-40:] if isinstance(c, dict) and "close" in c]
                     if nb: etat["bougies"], etat["prix_actuel"] = nb, nb[-1]["close"]
@@ -153,6 +161,7 @@ async def boucle_compte(is_demo: bool):
                 while sio.connected and not config["reconnect"]:
                     if is_demo and config["actif"] != actif_local:
                         etat["bougies"], etat["prix_actuel"] = [], 0.0
+                        await sio.emit("subfor", config["actif"])
                         await sio.emit("changeSymbol", {"asset": config["actif"], "period": 60})
                         await sio.emit("loadHistoryPeriod", {"asset": config["actif"], "index": int(datetime.now().timestamp()), "time": int(datetime.now().timestamp()), "offset": 40, "period": 60})
                         actif_local = config["actif"]

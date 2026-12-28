@@ -26,11 +26,12 @@ config = {
     "amount": 1.0,
     "duration": 60,
     "mode": "demo",
-    "enabled": False
+    "enabled": False,
+    "reconnect": False
 }
 
 etat = {
-    "status": "Recherche du serveur Pocket Option...",
+    "status": "Initialisation du scanner Pocket Option...",
     "connected": False,
     "solde_demo": 0.0,
     "solde_reel": 0.0,
@@ -51,34 +52,33 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
-# Liste des serveurs et chemins officiels Pocket Option
-ENDPOINTS_PO = [
-    ("https://po.site", "/socket.io"),
-    ("https://po.site", "/socket.io"),
-    ("https://po.site", "/socket.io"),
-    ("https://po.site", "/socket.io"),
-    ("https://po.site", "/cabinet-client/socket.io"),
-    ("https://po.site", "/cabinet-client/socket.io"),
-    ("https://po.site", "/cabinet-client/socket.io"),
-    ("https://po.market", "/socket.io"),
-    ("https://po.market", "/socket.io"),
-    ("https://po.market", "/socket.io"),
-]
+# Construction dynamique des sous-domaines officiels Pocket Option
+PREFIXES = ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu", ""]
+DOMAINES = ["po.site", "po.market"]
+PATHS = ["/socket.io", "/cabinet-client/socket.io"]
+
+ENDPOINTS_PO = []
+for dom in DOMAINES:
+    for pref in PREFIXES:
+        host = f"https://{pref}.{dom}" if pref else f"https://{dom}"
+        for p in PATHS:
+            ENDPOINTS_PO.append((host, p))
 
 async def moteur_direct():
     while True:
         token = config["token"]
         if not token:
             etat["connected"] = False
-            etat["status"] = "En attente du sessionToken dans SSID_DEMO"
+            etat["status"] = "En attente du sessionToken"
             await asyncio.sleep(3)
             continue
 
+        config["reconnect"] = False
         sio = socketio.AsyncClient(reconnection=False)
 
         @sio.event
         async def connect():
-            etat["status"] = "Socket ouvert, authentification..."
+            etat["status"] = "Socket ouvert, envoi du sessionToken..."
             await sio.emit("auth", {
                 "sessionToken": token,
                 "session": token,
@@ -137,12 +137,12 @@ async def moteur_direct():
                 etat["status"] = f"Connecté en direct ({url})"
                 break
             except Exception:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.2)
 
         if serveur_trouve:
             try:
                 await sio.emit("changeSymbol", {"asset": config["actif"], "period": 60})
-                while sio.connected:
+                while sio.connected and not config["reconnect"]:
                     if config["enabled"] and len(etat["bougies"]) >= 2:
                         direction = "call" if etat["bougies"][-1]["close"] > etat["bougies"][-2]["close"] else "put"
                         is_demo_val = 1 if config["mode"] == "demo" else 0
@@ -172,9 +172,9 @@ async def moteur_direct():
                     await sio.disconnect()
         else:
             etat["connected"] = False
-            etat["status"] = "Aucun serveur PO accessible depuis Render"
+            etat["status"] = "Serveurs Pocket Option injoignables depuis Render"
 
-        await asyncio.sleep(5)
+        await asyncio.sleep(4)
 
 @app.on_event("startup")
 async def startup():
@@ -208,6 +208,7 @@ async def get_status(actif: Optional[str] = None):
 async def set_config(data: ConfigPayload):
     if data.session:
         config["token"] = data.session.strip()
+        config["reconnect"] = True
     if data.uid:
         config["uid"] = str(data.uid).strip()
     if data.actif:

@@ -1,5 +1,4 @@
 import os
-import re
 import json
 import asyncio
 from datetime import datetime
@@ -8,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
 import uvicorn
-from pocketoptionapi_async import AsyncPocketOptionClient
+import socketio
 
 app = FastAPI()
 
@@ -21,18 +20,17 @@ app.add_middleware(
 )
 
 config = {
-    "ssid_demo": os.getenv("SSID_DEMO", ""),
-    "ssid_real": os.getenv("SSID_REAL", ""),
+    "token": os.getenv("SSID_DEMO", "").strip(),
+    "uid": os.getenv("USER_UID", "145350882").strip(),
     "actif": "EURUSD_otc",
     "amount": 1.0,
     "duration": 60,
     "mode": "demo",
-    "enabled": False,
-    "reload_needed": True
+    "enabled": False
 }
 
 etat = {
-    "status": "En attente des SSID dans Render",
+    "status": "Initialisation du moteur direct...",
     "connected": False,
     "solde_demo": 0.0,
     "solde_reel": 0.0,
@@ -43,7 +41,7 @@ etat = {
 
 class ConfigPayload(BaseModel):
     session: Optional[str] = ""
-    uid: Optional[str] = ""
+    uid: Optional[str] = "145350882"
     actif: Optional[str] = "EURUSD_otc"
 
 class TogglePayload(BaseModel):
@@ -53,129 +51,127 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
-def formater_ssid_valide(raw_val: str, is_demo: bool) -> str:
-    """Nettoie et convertit n'importe quel format copié depuis Chrome en vrai SSID JSON."""
-    val = str(raw_val).strip()
-    if not val:
-        return ""
+# Serveurs WebSocket officiels Pocket Option
+PO_SERVERS = [
+    "https://po.market",
+    "https://po.market",
+    "https://po.market",
+    "https://po.market"
+]
 
-    # 1. Si c'est déjà un JSON 42["auth",{...}] valide
-    if val.startswith('42["auth",'):
-        try:
-            json_part = val[len('42["auth",'):-1]
-            data = json.loads(json_part)
-            data["isDemo"] = 1 if is_demo else 0
-            return f'42["auth",{json.dumps(data, separators=(",", ":"))}]'
-        except Exception:
-            pass
-
-    # 2. Extraction automatique du sessionToken ou session dans la vue dépliée Chrome
-    match_token = re.search(r'(?:sessionToken|session)\s*[:=]\s*["\']([^"\']+)["\']', val)
-    token = match_token.group(1) if match_token else val.strip('"').strip("'")
-
-    # Extraction de l'UID (par défaut 145350882)
-    match_uid = re.search(r'uid\s*[:=]\s*["\']?(\d+)["\']?', val)
-    uid = int(match_uid.group(1)) if match_uid else 145350882
-
-    payload = {
-        "session": token,
-        "isDemo": 1 if is_demo else 0,
-        "uid": uid,
-        "platform": 2
-    }
-    return f'42["auth",{json.dumps(payload, separators=(",", ":"))}]'
-
-async def moteur_trading():
-    client_d = None
-    client_r = None
-
+async def moteur_direct():
     while True:
-        try:
-            ssid_d = formater_ssid_valide(config["ssid_demo"], True)
-            ssid_r = formater_ssid_valide(config["ssid_real"], False)
-
-            if not ssid_d and not ssid_r:
-                etat["connected"] = False
-                etat["status"] = "En attente de SSID_DEMO et SSID_REAL dans Render"
-                await asyncio.sleep(3)
-                continue
-
-            if config["reload_needed"] or (ssid_d and client_d is None) or (ssid_r and client_r is None):
-                if client_d:
-                    try: await client_d.disconnect()
-                    except: pass
-                if client_r:
-                    try: await client_r.disconnect()
-                    except: pass
-
-                etat["status"] = "Connexion aux comptes Pocket Option..."
-
-                if ssid_d:
-                    client_d = AsyncPocketOptionClient(ssid=ssid_d, is_demo=True)
-                    await client_d.connect()
-                    await asyncio.sleep(2)
-
-                if ssid_r:
-                    client_r = AsyncPocketOptionClient(ssid=ssid_r, is_demo=False)
-                    await client_r.connect()
-                    await asyncio.sleep(2)
-
-                config["reload_needed"] = False
-
-            candles = []
-
-            if client_d:
-                solde_d = await client_d.get_balance()
-                if solde_d is not None:
-                    etat["solde_demo"] = float(solde_d)
-                candles = await client_d.get_candles(config["actif"], 60, 25)
-
-            if client_r:
-                solde_r = await client_r.get_balance()
-                if solde_r is not None:
-                    etat["solde_reel"] = float(solde_r)
-                if not candles:
-                    candles = await client_r.get_candles(config["actif"], 60, 25)
-
-            if candles:
-                etat["bougies"] = candles
-                etat["prix_actuel"] = candles[-1]["close"]
-
-            if config["enabled"] and candles and len(candles) >= 2:
-                direction = "call" if candles[-1]["close"] > candles[-2]["close"] else "put"
-                cible = client_r if (config["mode"] == "real" and client_r) else client_d
-                label_mode = "REAL" if (config["mode"] == "real" and client_r) else "DEMO"
-
-                if cible:
-                    await cible.place_order(
-                        asset=config["actif"],
-                        amount=config["amount"],
-                        direction=direction,
-                        duration=config["duration"]
-                    )
-                    heure = datetime.now().strftime("%H:%M:%S")
-                    etat["logs"].insert(0, {
-                        "time": heure,
-                        "mode": label_mode,
-                        "asset": config["actif"],
-                        "direction": direction.upper(),
-                        "amount": config["amount"]
-                    })
-                    etat["logs"] = etat["logs"][:20]
-
-            etat["connected"] = True
-            etat["status"] = "Connecté en direct"
-
-        except Exception as e:
+        token = config["token"]
+        if not token:
             etat["connected"] = False
-            etat["status"] = f"Erreur de connexion : {str(e)}"
-            config["reload_needed"] = True
+            etat["status"] = "En attente du sessionToken dans SSID_DEMO"
+            await asyncio.sleep(3)
+            continue
+
+        sio = socketio.AsyncClient(reconnection=False)
+        auth_reussi = asyncio.Event()
+
+        @sio.event
+        async def connect():
+            etat["status"] = "Socket ouvert, envoi du sessionToken..."
+            # Envoi au format exact capturé sur ton Chromebook
+            await sio.emit("auth", {
+                "sessionToken": token,
+                "uid": str(config["uid"]),
+                "lang": "fr",
+                "currentUrl": "cabinet",
+                "isChart": 1
+            })
+
+        @sio.on("*")
+        async def catch_all(event, data):
+            # Capture automatique des soldes et prix envoyés par Pocket Option
+            texte = json.dumps(data) if not isinstance(data, str) else data
+            if "balance" in texte.lower() or "demobalance" in texte.lower():
+                try:
+                    d = data if isinstance(data, dict) else json.loads(data)
+                    if "demoBalance" in d:
+                        etat["solde_demo"] = float(d["demoBalance"])
+                    if "balance" in d:
+                        etat["solde_reel"] = float(d["balance"])
+                    etat["connected"] = True
+                    etat["status"] = "Connecté en direct"
+                    auth_reussi.set()
+                except Exception:
+                    pass
+
+            # Capture des cotations en direct
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
+                try:
+                    tick = data[0]
+                    if len(tick) >= 3 and str(tick[0]) == config["actif"]:
+                        prix = float(tick[2])
+                        etat["prix_actuel"] = prix
+                        etat["bougies"].append({
+                            "time": int(tick[1]),
+                            "open": prix,
+                            "high": prix,
+                            "low": prix,
+                            "close": prix
+                        })
+                        etat["bougies"] = etat["bougies"][-30:]
+                except Exception:
+                    pass
+
+        connecte_sur_un_serveur = False
+        for url in PO_SERVERS:
+            try:
+                etat["status"] = f"Tentative sur {url}..."
+                await sio.connect(
+                    url,
+                    transports=["websocket"],
+                    headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"}
+                )
+                connecte_sur_un_serveur = True
+                break
+            except Exception as e:
+                etat["status"] = f"Serveur {url} : {str(e)}"
+                await asyncio.sleep(1)
+
+        if connecte_sur_un_serveur:
+            try:
+                # Demande l'abonnement à l'actif OTC
+                await sio.emit("changeSymbol", {"asset": config["actif"], "period": 60})
+                while sio.connected:
+                    # Exécution automatique si activée
+                    if config["enabled"] and len(etat["bougies"]) >= 2:
+                        direction = "call" if etat["bougies"][-1]["close"] > etat["bougies"][-2]["close"] else "put"
+                        is_demo_val = 1 if config["mode"] == "demo" else 0
+                        await sio.emit("openOrder", {
+                            "asset": config["actif"],
+                            "amount": config["amount"],
+                            "action": direction,
+                            "isDemo": is_demo_val,
+                            "requestId": int(datetime.now().timestamp()),
+                            "optionType": 100,
+                            "time": config["duration"]
+                        })
+                        heure = datetime.now().strftime("%H:%M:%S")
+                        etat["logs"].insert(0, {
+                            "time": heure,
+                            "mode": "DEMO" if is_demo_val else "REAL",
+                            "asset": config["actif"],
+                            "direction": direction.upper(),
+                            "amount": config["amount"]
+                        })
+                        etat["logs"] = etat["logs"][:20]
+                    await asyncio.sleep(5)
+            except Exception as e:
+                etat["status"] = f"Flux interrompu : {str(e)}"
+            finally:
+                if sio.connected:
+                    await sio.disconnect()
 
         await asyncio.sleep(4)
 
 @app.on_event("startup")
 async def startup():
-    asyncio.create_task(moteur_trading())
+    asyncio.create_task(moteur_direct())
 
 @app.get("/")
 async def racine():
@@ -204,14 +200,12 @@ async def get_status(actif: Optional[str] = None):
 @app.post("/config")
 async def set_config(data: ConfigPayload):
     if data.session:
-        if '"isDemo":1' in data.session or "'isDemo': 1" in data.session:
-            config["ssid_demo"] = data.session
-        else:
-            config["ssid_real"] = data.session
-        config["reload_needed"] = True
+        config["token"] = data.session.strip()
+    if data.uid:
+        config["uid"] = str(data.uid).strip()
     if data.actif:
         config["actif"] = data.actif
-    return {"ok": True, "message": "Configuration enregistrée"}
+    return {"ok": True, "message": "Token mis à jour"}
 
 @app.post("/toggle-bot")
 async def toggle_bot(data: TogglePayload):

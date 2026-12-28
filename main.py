@@ -45,11 +45,10 @@ class TogglePayload(BaseModel):
     actif: Optional[str] = None
 
 ENDPOINTS_PO = [
-    (f"https://{p}.{d}", path)
-    for d in ["po.market", "po.site"]
-    for p in ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu"]
-    for path in ["/socket.io", "/cabinet-client/socket.io"]
-]
+    (f"https://{p}.po.site", path)
+    for p in ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu", "cabinet"]
+    for path in ["/cabinet-client/socket.io", "/socket.io"]
+] + [("https://po.site", "/cabinet-client/socket.io"), ("https://po.site", "/socket.io")]
 
 def decode_po(raw: Any) -> Any:
     if isinstance(raw, bytes):
@@ -93,38 +92,41 @@ async def moteur_direct():
             continue
 
         config["reconnect"], config["actif_prev"] = False, ""
-        sio = socketio.AsyncClient(reconnection=False)
+        serveur_actif = False
 
-        @sio.event
-        async def connect():
-            etat["status"] = "Authentification en cours..."
-            await sio.emit("auth", {"sessionToken": token, "uid": str(config["uid"]), "lang": "fr", "currentUrl": "cabinet", "isChart": 1})
-            await sio.emit("getBalance", {"isDemo": 1})
-            await sio.emit("getBalance", {"isDemo": 0})
-
-        @sio.on("*")
-        async def catch_all(event, data):
-            d = decode_po(data)
-            etat["dernier_event_po"] = f"{event}: {str(d)[:140]}"
-            lire_soldes(d)
-            if isinstance(d, list) and d and isinstance(d[0], list) and len(d[0]) >= 3 and str(d[0][0]) == config["actif"]:
-                try: maj_bougie(int(float(d[0][1])), float(d[0][2]))
-                except Exception: pass
-            if isinstance(d, dict) and isinstance(d.get("candles"), list):
-                nb = [{"time": int(c["time"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]), "close": float(c["close"])} for c in d["candles"][-40:] if isinstance(c, dict) and "close" in c]
-                if nb: etat["bougies"], etat["prix_actuel"] = nb, nb[-1]["close"]
-
-        ok = False
         for url, path in ENDPOINTS_PO:
-            try:
-                await sio.connect(url, socketio_path=path, transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
-                ok, etat["connected"], etat["status"] = True, True, f"Connecté en direct ({url})"
+            if config["reconnect"]:
                 break
-            except Exception:
-                await asyncio.sleep(0.2)
+            sio = socketio.AsyncClient(reconnection=False)
+            reponse_recue = asyncio.Event()
 
-        if ok:
+            @sio.event
+            async def connect():
+                await sio.emit("auth", {"sessionToken": token, "uid": str(config["uid"]), "lang": "fr", "currentUrl": "cabinet", "isChart": 1})
+                await sio.emit("getBalance", {"isDemo": 1})
+                await sio.emit("getBalance", {"isDemo": 0})
+
+            @sio.on("*")
+            async def catch_all(event, data):
+                d = decode_po(data)
+                etat["dernier_event_po"] = f"{event}: {str(d)[:140]}"
+                reponse_recue.set()
+                lire_soldes(d)
+                if isinstance(d, list) and d and isinstance(d[0], list) and len(d[0]) >= 3 and str(d[0][0]) == config["actif"]:
+                    try: maj_bougie(int(float(d[0][1])), float(d[0][2]))
+                    except Exception: pass
+                if isinstance(d, dict) and isinstance(d.get("candles"), list):
+                    nb = [{"time": int(c["time"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]), "close": float(c["close"])} for c in d["candles"][-40:] if isinstance(c, dict) and "close" in c]
+                    if nb: etat["bougies"], etat["prix_actuel"] = nb, nb[-1]["close"]
+
             try:
+                etat["status"] = f"Test {url}{path}..."
+                await sio.connect(url, socketio_path=path, transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
+                # Attend max 3s une vraie réponse de Pocket Option
+                await asyncio.wait_for(reponse_recue.wait(), timeout=3.0)
+                serveur_actif = True
+                etat["connected"], etat["status"] = True, f"Connecté en direct ({url}{path})"
+
                 while sio.connected and not config["reconnect"]:
                     if config["actif"] != config["actif_prev"]:
                         etat["bougies"], etat["prix_actuel"] = [], 0.0
@@ -138,12 +140,16 @@ async def moteur_direct():
                         etat["logs"].insert(0, {"time": datetime.now().strftime("%H:%M:%S"), "mode": "DEMO" if is_d else "REAL", "asset": config["actif"], "direction": direction.upper(), "amount": config["amount"]})
                         etat["logs"] = etat["logs"][:20]
                     await asyncio.sleep(4)
-            except Exception as e:
-                etat["status"] = f"Flux interrompu : {str(e)}"
+                break
+            except Exception:
+                pass
             finally:
-                if sio.connected: await sio.disconnect()
-        else:
-            etat["connected"], etat["status"] = False, "Serveurs PO injoignables"
+                if sio.connected:
+                    await sio.disconnect()
+
+        if not serveur_actif:
+            etat["connected"] = False
+            etat["status"] = "Aucun serveur po.site n'a répondu (vérifie si ton sessionToken est toujours actif)"
         await asyncio.sleep(4)
 
 @app.on_event("startup")

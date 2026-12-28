@@ -45,10 +45,11 @@ class TogglePayload(BaseModel):
     actif: Optional[str] = None
 
 ENDPOINTS_PO = [
-    (f"https://{p}.po.site", path)
-    for p in ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu", "cabinet"]
+    (f"https://{p}.{d}", path)
+    for d in ["po.site", "po.market"]
+    for p in ["api-eu", "api-l", "api-c", "api-us-north", "demo-api-eu", "try-gf-eu"]
     for path in ["/cabinet-client/socket.io", "/socket.io"]
-] + [("https://po.site", "/cabinet-client/socket.io"), ("https://po.site", "/socket.io")]
+]
 
 def decode_po(raw: Any) -> Any:
     if isinstance(raw, bytes):
@@ -122,7 +123,6 @@ async def moteur_direct():
             try:
                 etat["status"] = f"Test {url}{path}..."
                 await sio.connect(url, socketio_path=path, transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
-                # Attend max 3s une vraie réponse de Pocket Option
                 await asyncio.wait_for(reponse_recue.wait(), timeout=3.0)
                 serveur_actif = True
                 etat["connected"], etat["status"] = True, f"Connecté en direct ({url}{path})"
@@ -149,7 +149,7 @@ async def moteur_direct():
 
         if not serveur_actif:
             etat["connected"] = False
-            etat["status"] = "Aucun serveur po.site n'a répondu (vérifie si ton sessionToken est toujours actif)"
+            etat["status"] = "Aucun serveur n'a répondu (sessionToken expiré ou bloqué)"
         await asyncio.sleep(4)
 
 @app.on_event("startup")

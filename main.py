@@ -30,7 +30,7 @@ config = {
 }
 
 etat = {
-    "status": "Initialisation du moteur direct...",
+    "status": "Recherche du serveur Pocket Option...",
     "connected": False,
     "solde_demo": 0.0,
     "solde_reel": 0.0,
@@ -51,12 +51,18 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
-# Serveurs WebSocket officiels Pocket Option
-PO_SERVERS = [
-    "https://po.market",
-    "https://po.market",
-    "https://po.market",
-    "https://po.market"
+# Liste des serveurs et chemins officiels Pocket Option
+ENDPOINTS_PO = [
+    ("https://po.site", "/socket.io"),
+    ("https://po.site", "/socket.io"),
+    ("https://po.site", "/socket.io"),
+    ("https://po.site", "/socket.io"),
+    ("https://po.site", "/cabinet-client/socket.io"),
+    ("https://po.site", "/cabinet-client/socket.io"),
+    ("https://po.site", "/cabinet-client/socket.io"),
+    ("https://po.market", "/socket.io"),
+    ("https://po.market", "/socket.io"),
+    ("https://po.market", "/socket.io"),
 ]
 
 async def moteur_direct():
@@ -69,15 +75,16 @@ async def moteur_direct():
             continue
 
         sio = socketio.AsyncClient(reconnection=False)
-        auth_reussi = asyncio.Event()
 
         @sio.event
         async def connect():
-            etat["status"] = "Socket ouvert, envoi du sessionToken..."
-            # Envoi au format exact capturé sur ton Chromebook
+            etat["status"] = "Socket ouvert, authentification..."
             await sio.emit("auth", {
                 "sessionToken": token,
-                "uid": str(config["uid"]),
+                "session": token,
+                "uid": int(config["uid"]) if str(config["uid"]).isdigit() else 145350882,
+                "isDemo": 1,
+                "platform": 2,
                 "lang": "fr",
                 "currentUrl": "cabinet",
                 "isChart": 1
@@ -85,7 +92,6 @@ async def moteur_direct():
 
         @sio.on("*")
         async def catch_all(event, data):
-            # Capture automatique des soldes et prix envoyés par Pocket Option
             texte = json.dumps(data) if not isinstance(data, str) else data
             if "balance" in texte.lower() or "demobalance" in texte.lower():
                 try:
@@ -96,11 +102,9 @@ async def moteur_direct():
                         etat["solde_reel"] = float(d["balance"])
                     etat["connected"] = True
                     etat["status"] = "Connecté en direct"
-                    auth_reussi.set()
                 except Exception:
                     pass
 
-            # Capture des cotations en direct
             if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
                 try:
                     tick = data[0]
@@ -118,27 +122,27 @@ async def moteur_direct():
                 except Exception:
                     pass
 
-        connecte_sur_un_serveur = False
-        for url in PO_SERVERS:
+        serveur_trouve = False
+        for url, path in ENDPOINTS_PO:
             try:
-                etat["status"] = f"Tentative sur {url}..."
+                etat["status"] = f"Test {url}{path}..."
                 await sio.connect(
                     url,
+                    socketio_path=path,
                     transports=["websocket"],
                     headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"}
                 )
-                connecte_sur_un_serveur = True
+                serveur_trouve = True
+                etat["connected"] = True
+                etat["status"] = f"Connecté en direct ({url})"
                 break
-            except Exception as e:
-                etat["status"] = f"Serveur {url} : {str(e)}"
-                await asyncio.sleep(1)
+            except Exception:
+                await asyncio.sleep(0.5)
 
-        if connecte_sur_un_serveur:
+        if serveur_trouve:
             try:
-                # Demande l'abonnement à l'actif OTC
                 await sio.emit("changeSymbol", {"asset": config["actif"], "period": 60})
                 while sio.connected:
-                    # Exécution automatique si activée
                     if config["enabled"] and len(etat["bougies"]) >= 2:
                         direction = "call" if etat["bougies"][-1]["close"] > etat["bougies"][-2]["close"] else "put"
                         is_demo_val = 1 if config["mode"] == "demo" else 0
@@ -166,8 +170,11 @@ async def moteur_direct():
             finally:
                 if sio.connected:
                     await sio.disconnect()
+        else:
+            etat["connected"] = False
+            etat["status"] = "Aucun serveur PO accessible depuis Render"
 
-        await asyncio.sleep(4)
+        await asyncio.sleep(5)
 
 @app.on_event("startup")
 async def startup():

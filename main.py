@@ -42,7 +42,6 @@ class TogglePayload(BaseModel):
     duration: Optional[int] = 60
     actif: Optional[str] = None
 
-# Assemblage dynamique pour éviter toute coupure des sous-domaines
 HOSTS_PO = [
     f"https://{p}.{d}"
     for d in ["po.market", "po.site"]
@@ -81,9 +80,15 @@ def decode_po(raw: Any) -> Any:
 
 def scanner_solde(obj: Any, cle_solde: str):
     if isinstance(obj, dict):
-        if obj.get("balance") is not None:
-            try: etat[cle_solde] = float(obj["balance"])
-            except Exception: pass
+        for k in ("balance", "demoBalance", "realBalance"):
+            if obj.get(k) is not None:
+                try:
+                    val = float(obj[k])
+                    if k == "demoBalance": etat["solde_demo"] = val
+                    elif k == "realBalance": etat["solde_reel"] = val
+                    else: etat[cle_solde] = val
+                except Exception:
+                    pass
         for v in obj.values():
             scanner_solde(v, cle_solde)
     elif isinstance(obj, list):
@@ -114,11 +119,14 @@ async def boucle_compte(is_demo: bool):
         @sio.event
         async def connect():
             await sio.emit("auth", payload)
+            await asyncio.sleep(0.5)
+            await sio.emit("ps")
+            await sio.emit("getBalance", {"isDemo": 1 if is_demo else 0})
 
         @sio.on("*")
         async def catch_all(event, data):
             d = decode_po(data)
-            if is_demo:
+            if is_demo and event != "updateAssets":
                 etat["dernier_event_po"] = f"{event}: {str(d)[:130]}"
             scanner_solde(d, cle_solde)
 
@@ -135,8 +143,6 @@ async def boucle_compte(is_demo: bool):
             if config["reconnect"]:
                 break
             try:
-                if is_demo:
-                    etat["status"] = f"Connexion à {url}..."
                 await sio.connect(url, socketio_path="/socket.io", transports=["websocket"], headers={"Origin": "https://pocketoption.com", "User-Agent": "Mozilla/5.0"})
                 connecte = True
                 etat["connected"] = True
@@ -159,9 +165,7 @@ async def boucle_compte(is_demo: bool):
                         etat["logs"] = etat["logs"][:20]
                     await asyncio.sleep(4)
                 break
-            except Exception as e:
-                if is_demo:
-                    etat["status"] = f"Échec {url}: {str(e)[:40]}"
+            except Exception:
                 await asyncio.sleep(0.3)
             finally:
                 if sio.connected:
@@ -180,7 +184,7 @@ async def startup():
 
 @app.get("/")
 async def racine():
-    return {"service": "Obsidian-X Bot", "status": etat["status"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "dernier_event_po": etat["dernier_event_po"]}
+    return {"service": "Obsidian-X Bot", "status": etat["status"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "prix_actuel": etat["prix_actuel"], "dernier_event_po": etat["dernier_event_po"]}
 
 @app.get("/status")
 async def get_status(actif: Optional[str] = None):

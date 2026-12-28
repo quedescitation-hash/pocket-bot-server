@@ -1,4 +1,4 @@
-import os, json, asyncio
+import os, json, zlib, asyncio
 from datetime import datetime
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +27,7 @@ etat = {
     "prix_actuel": 0.0,
     "bougies": [],
     "logs": [],
+    "events_recus": [],
     "dernier_event_po": "Aucun"
 }
 
@@ -72,7 +73,10 @@ def extraire_payload_auth(raw: str, is_demo: bool) -> Optional[dict]:
 
 def decode_po(raw: Any) -> Any:
     if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="ignore")
+        try:
+            raw = zlib.decompress(raw).decode("utf-8", errors="ignore")
+        except Exception:
+            raw = raw.decode("utf-8", errors="ignore")
     if isinstance(raw, str):
         try: return json.loads(raw)
         except Exception: return raw
@@ -119,29 +123,24 @@ async def boucle_compte(is_demo: bool):
         @sio.event
         async def connect():
             await sio.emit("auth", payload)
-            await asyncio.sleep(0.5)
-            await sio.emit("indicator/load")
-            await sio.emit("favorite/load")
-            await sio.emit("price-alert/load")
-            await sio.emit("subscribeSymbol", config["actif"])
-            await sio.emit("subfor", config["actif"])
 
         @sio.on("*")
         async def catch_all(event, data):
             d = decode_po(data)
-            if is_demo and event not in ("updateAssets", "updateStream"):
-                etat["dernier_event_po"] = f"{event}: {str(d)[:130]}"
+            if is_demo:
+                if event not in etat["events_recus"]:
+                    etat["events_recus"].append(event)
+                if event != "updateAssets":
+                    etat["dernier_event_po"] = f"{event}: {str(d)[:140]}"
             scanner_solde(d, cle_solde)
 
             if is_demo:
-                # Flux de cotations en direct (updateStream ou liste [[actif, ts, prix]])
                 if isinstance(d, list) and d:
                     items = d if isinstance(d[0], list) else [d]
                     for tick in items:
                         if isinstance(tick, list) and len(tick) >= 3 and str(tick[0]) == config["actif"]:
                             try: maj_bougie(int(float(tick[1])), float(tick[2]))
                             except Exception: pass
-                # Historique de bougies
                 if isinstance(d, dict) and isinstance(d.get("candles"), list):
                     nb = [{"time": int(c["time"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]), "close": float(c["close"])} for c in d["candles"][-40:] if isinstance(c, dict) and "close" in c]
                     if nb: etat["bougies"], etat["prix_actuel"] = nb, nb[-1]["close"]
@@ -156,6 +155,9 @@ async def boucle_compte(is_demo: bool):
                 etat["connected"] = True
                 if is_demo:
                     etat["status"] = f"Connecté en direct ({url})"
+                await asyncio.sleep(1.5)
+                await sio.emit("indicator/load")
+                await sio.emit("favorite/load")
                 actif_local = ""
 
                 while sio.connected and not config["reconnect"]:
@@ -193,12 +195,12 @@ async def startup():
 
 @app.get("/")
 async def racine():
-    return {"service": "Obsidian-X Bot", "status": etat["status"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "prix_actuel": etat["prix_actuel"], "dernier_event_po": etat["dernier_event_po"]}
+    return {"service": "Obsidian-X Bot", "status": etat["status"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "prix_actuel": etat["prix_actuel"], "events_recus": etat["events_recus"], "dernier_event_po": etat["dernier_event_po"]}
 
 @app.get("/status")
 async def get_status(actif: Optional[str] = None):
     if actif: config["actif"] = actif
-    return {"status": etat["status"], "connected": etat["connected"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "demo_balance": etat["solde_demo"], "real_balance": etat["solde_reel"], "actif": config["actif"], "prix_actuel": etat["prix_actuel"], "bougies": etat["bougies"], "candles": etat["bougies"], "enabled": config["enabled"], "mode": config["mode"], "logs": etat["logs"], "dernier_event_po": etat["dernier_event_po"]}
+    return {"status": etat["status"], "connected": etat["connected"], "solde_demo": etat["solde_demo"], "solde_reel": etat["solde_reel"], "demo_balance": etat["solde_demo"], "real_balance": etat["solde_reel"], "actif": config["actif"], "prix_actuel": etat["prix_actuel"], "bougies": etat["bougies"], "candles": etat["bougies"], "enabled": config["enabled"], "mode": config["mode"], "logs": etat["logs"], "events_recus": etat["events_recus"], "dernier_event_po": etat["dernier_event_po"]}
 
 @app.post("/config")
 async def set_config(data: ConfigPayload):
